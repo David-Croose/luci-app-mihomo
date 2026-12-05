@@ -10,6 +10,12 @@ var callGetStatus = rpc.declare({
     expect: {}
 });
 
+var callQuickStatus = rpc.declare({
+    object: 'luci-app-mihomo',
+    method: 'quickStatus',
+    expect: {}
+});
+
 var callSetNode = rpc.declare({
     object: 'luci-app-mihomo',
     method: 'setNode',
@@ -54,10 +60,99 @@ return view.extend({
 
     render: function(data) {
         var m, s, o;
+        // Read-only widgets read from this object so a subscription update
+        // can refresh them in place without a full page reload.
+        var state = data;
 
         m = new form.Map('mihomo', _('Mihomo Proxy'), _('Transparent proxy based on mihomo (Clash Meta).'));
         s = m.section(form.NamedSection, 'main', 'mihomo');
         s.anonymous = true;
+
+        // Resolve the DOM widget in a way that works with both LuCI's
+        // widget wrapper (.node) and a bare DOM element.
+        var getWidgetDom = function(widget, section_id) {
+            var el = widget && widget.getUIElement ? widget.getUIElement(section_id) : null;
+            if (!el) return null;
+            return el.node ? el.node : el;
+        };
+
+        // Rebuild the node dropdown. Used only on initial render and after a
+        // subscription update (never by the 5s poll, which would disrupt the
+        // user's interaction with the dropdown).
+        var rebuildNodeOptions = function(section_id, nodes, currentVal) {
+            var opt = s.getOption('selected_node');
+            var dom = getWidgetDom(opt, section_id);
+            var selectEl = null;
+            if (dom && dom.nodeName === 'SELECT') selectEl = dom;
+            else if (dom && dom.querySelector) selectEl = dom.querySelector('select');
+            if (!selectEl) return;
+
+            selectEl.innerHTML = '';
+            (nodes || []).forEach(function(node) {
+                var option = document.createElement('option');
+                option.value = node;
+                option.textContent = node;
+                selectEl.appendChild(option);
+            });
+            if (currentVal && (nodes || []).indexOf(currentVal) === -1) {
+                var option = document.createElement('option');
+                option.value = currentVal;
+                option.textContent = currentVal;
+                selectEl.appendChild(option);
+            }
+            selectEl.value = currentVal || '';
+            uci.set('mihomo', section_id, 'selected_node', currentVal || '');
+        };
+
+        // Update only the three live fields in place. The node dropdown value
+        // is set without rebuilding its options, so a poll cannot interrupt
+        // an in-progress selection.
+        var refreshLiveFields = function(section_id, newData) {
+            state = newData;
+
+            var nodeOpt = s.getOption('selected_node');
+            var nodeDom = getWidgetDom(nodeOpt, section_id);
+            var selectEl = null;
+            if (nodeDom && nodeDom.nodeName === 'SELECT') selectEl = nodeDom;
+            else if (nodeDom && nodeDom.querySelector) selectEl = nodeDom.querySelector('select');
+
+            if (selectEl) {
+                var currentVal = newData.proxy_node || '';
+                if (currentVal && selectEl.value !== currentVal) {
+                    var found = false;
+                    for (var i = 0; i < selectEl.options.length; i++) {
+                        if (selectEl.options[i].value === currentVal) { found = true; break; }
+                    }
+                    if (!found) {
+                        var option = document.createElement('option');
+                        option.value = currentVal;
+                        option.textContent = currentVal;
+                        selectEl.appendChild(option);
+                    }
+                    // Never override a dropdown the user is interacting with.
+                    if (document.activeElement !== selectEl)
+                        selectEl.value = currentVal;
+                }
+            }
+
+            var setReadonly = function(name, value) {
+                var opt = s.getOption(name);
+                var dom = getWidgetDom(opt, section_id);
+                var input = (dom && dom.nodeName === 'INPUT') ? dom :
+                    (dom && dom.querySelector ? dom.querySelector('input') : null);
+                if (input && input.value !== value) input.value = value;
+                else if (!input && opt && opt.setValue) opt.setValue(value);
+            };
+
+            var expireStr = (newData.expire && newData.expire !== '0')
+                ? new Date(parseInt(newData.expire, 10) * 1000).toLocaleString()
+                : _('Unknown');
+            setReadonly('_expire', expireStr);
+            var usedBytes = (parseInt(newData.upload, 10) || 0) + (parseInt(newData.download, 10) || 0);
+            var totalBytes = parseInt(newData.total, 10) || 0;
+            setReadonly('_traffic', formatBytes(usedBytes) + ' / ' +
+                (totalBytes ? formatBytes(totalBytes) : _('Unknown')));
+        };
 
         o = s.option(form.Flag, 'enabled', _('Enable Mihomo'), _('Start mihomo proxy and iptables rules on boot.'));
         o.rmempty = false;
@@ -79,36 +174,33 @@ return view.extend({
                 return Promise.reject(new Error('No URL'));
             }
 
+            // Disable the button while the backend downloads, restarts
+            // mihomo and performs up to 30 API probes.
+            var getBtnDom = function(widget) {
+                if (!widget) return null;
+                var el = widget.getUIElement ? widget.getUIElement(section_id) : null;
+                if (!el) return null;
+                return el.node ? el.node : el;
+            };
+            var btnDom = getBtnDom(this);
+            if (btnDom && btnDom.nodeName === 'BUTTON') btnDom.disabled = true;
+            var selfBtn = this;
+            var restoreBtn = function() {
+                var el = getBtnDom(selfBtn);
+                if (el && el.nodeName === 'BUTTON') el.disabled = false;
+            };
+
             return callUpdateSubscription(url).then(function(res) {
+                restoreBtn();
                 if (res && res.result === 'ok') {
+                    // Re-run status and repopulate every dynamic control.
+                    // A full page reload would discard unsaved edits in the
+                    // other widgets, so update the DOM in place instead.
                     return callGetStatus().then(function(newData) {
-                        var nodeOpt = self.section.getOption('selected_node');
-                        if (nodeOpt) {
-                            var nodeElem = nodeOpt.getUIElement(section_id);
-                            if (nodeElem && nodeElem.node) {
-                                var selectEl = nodeElem.node.querySelector('select');
-                                if (selectEl) {
-                                    selectEl.innerHTML = '';
-                                    if (newData.all_nodes && newData.all_nodes.length) {
-                                        newData.all_nodes.forEach(function(node) {
-                                            var opt = document.createElement('option');
-                                            opt.value = node;
-                                            opt.textContent = node;
-                                            selectEl.appendChild(opt);
-                                        });
-                                    }
-                                    var currentVal = newData.proxy_node || '';
-                                    if (currentVal && (!newData.all_nodes || newData.all_nodes.indexOf(currentVal) === -1)) {
-                                        var opt = document.createElement('option');
-                                        opt.value = currentVal;
-                                        opt.textContent = currentVal;
-                                        selectEl.appendChild(opt);
-                                    }
-                                    selectEl.value = currentVal || '';
-                                    uci.set('mihomo', section_id, 'selected_node', currentVal);
-                                }
-                            }
-                        }
+                        // Subscription update may change the node list, so
+                        // rebuild the dropdown here, then refresh live fields.
+                        rebuildNodeOptions(section_id, newData.all_nodes, newData.proxy_node || '');
+                        refreshLiveFields(section_id, newData);
                         alert(_('Subscription updated successfully'));
                     }).catch(function(err) {
                         alert(_('Subscription updated, but failed to refresh node list') + ': ' + (err.message || String(err)));
@@ -118,6 +210,7 @@ return view.extend({
                     alert(_('Update failed') + ': ' + msg);
                 }
             }).catch(function(err) {
+                restoreBtn();
                 alert(_('Update failed') + ': ' + (err.message || String(err)));
             });
         };
@@ -139,13 +232,13 @@ return view.extend({
         }
         o.cfgvalue = function(section_id) {
             var saved = uci.get('mihomo', section_id, 'selected_node');
-            return saved || data.proxy_node || '';
+            return saved || state.proxy_node || '';
         };
         o.write = function(section_id, value) {
             uci.set('mihomo', section_id, 'selected_node', value);
         };
         o.onchange = function(ev, section_id, value) {
-            if (value && value !== data.proxy_node) {
+            if (value && value !== state.proxy_node) {
                 callSetNode(value).then(function() {
                     var msg = ev.target.parentNode.querySelector('.node-switch-msg');
                     if (!msg) {
@@ -168,8 +261,8 @@ return view.extend({
         o = s.option(form.Value, '_expire', _('Expire Time'));
         o.readonly = true;
         o.cfgvalue = function() {
-            if (data.expire && data.expire !== '0') {
-                return new Date(parseInt(data.expire) * 1000).toLocaleString();
+            if (state.expire && state.expire !== '0') {
+                return new Date(parseInt(state.expire) * 1000).toLocaleString();
             }
             return _('Unknown');
         };
@@ -177,44 +270,45 @@ return view.extend({
         o = s.option(form.Value, '_traffic', _('Traffic'));
         o.readonly = true;
         o.cfgvalue = function() {
-            var used = (parseInt(data.upload || 0)) + (parseInt(data.download || 0));
-            var total = parseInt(data.total || 0);
+            var used = (parseInt(state.upload || 0)) + (parseInt(state.download || 0));
+            var total = parseInt(state.total || 0);
             var usedStr = formatBytes(used);
             var totalStr = total ? formatBytes(total) : _('Unknown');
             return usedStr + ' / ' + totalStr;
         };
 
-        o = s.option(form.ListValue, 'mode', _('Proxy Mode'), _('Global forces all traffic through proxy; Rule uses rule-based routing.'));
-        o.value('Rule', _('Rule'));
-        o.value('Global', _('Global'));
-        o.value('Direct', _('Direct'));
-        o.rmempty = false;
+        // Proxy mode is intentionally hidden and forced to "rule" in the init
+        // script; rule-based routing keeps domestic sites direct and only
+        // sends foreign traffic through the selected node.
 
-        o = s.option(form.ListValue, 'log_level', _('Log Level'));
-        o.value('info', _('Info'));
-        o.value('debug', _('Debug'));
-        o.value('warning', _('Warning'));
-        o.value('error', _('Error'));
-        o.value('silent', _('Silent'));
-        o.rmempty = false;
+        // Log level, IPv6, Allow LAN and the three ports are intentionally
+        // hidden. Their UCI values are left untouched on save; Allow LAN is
+        // forced on in the init script so LAN clients always work.
 
-        o = s.option(form.Flag, 'ipv6', _('IPv6'), _('Enable IPv6 proxy support.'));
-        o.rmempty = false;
-
-        o = s.option(form.Flag, 'allow_lan', _('Allow LAN'), _('Allow other devices in the LAN to use this proxy.'));
-        o.rmempty = false;
-
-        o = s.option(form.Value, 'mixed_port', _('Mixed Port'), _('HTTP/SOCKS mixed proxy port (default 7890).'));
-        o.datatype = 'port';
-        o.placeholder = '7890';
-
-        o = s.option(form.Value, 'redir_port', _('Redir Port'), _('Transparent redirect port (default 7892).'));
-        o.datatype = 'port';
-        o.placeholder = '7892';
-
-        o = s.option(form.Value, 'tproxy_port', _('TProxy Port'), _('TProxy port (default 7893).'));
-        o.datatype = 'port';
-        o.placeholder = '7893';
+        // Refresh the three live fields (current node / expire / traffic)
+        // every 5 seconds via the lightweight quickStatus endpoint. This
+        // avoids a full page reload after a node switch, and never rebuilds
+        // the dropdown so an in-progress user selection is not overwritten.
+        // Defer start with setTimeout so the view is fully rendered first;
+        // keep m.render() as the direct return value of render().
+        setTimeout(function() {
+            var pollTimer = setInterval(function() {
+                var nodeDom = getWidgetDom(s.getOption('selected_node'), 'main');
+                var selectEl = null;
+                if (nodeDom && nodeDom.nodeName === 'SELECT') selectEl = nodeDom;
+                else if (nodeDom && nodeDom.querySelector) selectEl = nodeDom.querySelector('select');
+                // Stop polling once this view has been removed from the DOM.
+                if (!selectEl || !document.contains(selectEl)) {
+                    clearInterval(pollTimer);
+                    return;
+                }
+                callQuickStatus().then(function(newData) {
+                    refreshLiveFields('main', newData);
+                }).catch(function() {
+                    // Ignore transient RPC failures; the next tick retries.
+                });
+            }, 5000);
+        }, 1000);
 
         return m.render();
     }

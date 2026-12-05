@@ -5,7 +5,7 @@
             "uci": ["mihomo"],
             "ubus": {
                 "file": ["list", "read"],
-                "luci-app-mihomo": ["getStatus"]
+                "luci-app-mihomo": ["getStatus", "quickStatus"]
             },
             "file": {
                 "/": ["list", "read"],

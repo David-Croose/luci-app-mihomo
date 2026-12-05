@@ -10,6 +10,53 @@ CONF_FILE=$CONF_DIR/config.yaml
 
 FW_SCRIPT=$CONF_DIR/iptables.sh
 
+# Build dns.fake-ip-filter from the subscription's DIRECT domain rules.
+# Without this every domain (including domestic ones) gets a 198.18.x.x fake
+# IP. LAN clients cache that fake IP, and once mihomo is stopped the cached
+# address becomes unreachable, so domestic sites such as qq.com break even
+# though they should work regardless of mihomo's state. Domestic domains must
+# resolve to real IPs at the DNS layer; only proxied domains keep fake IPs.
+build_fake_ip_filter() {
+    local base=/tmp/mihomo_conf_base
+    local fip=/tmp/mihomo_fip
+    [ -f "$CONF_FILE" ] || return 1
+
+    # Remove any previous filter block (key line plus the list below it).
+    awk '
+    /^[[:space:]]*fake-ip-filter[[:space:]]*:/ { inblock=1; next }
+    inblock && /^[[:space:]]*-[[:space:]]/ { next }
+    inblock && /^[[:space:]]*$/ { next }
+    inblock { inblock=0 }
+    { print }
+    ' "$CONF_FILE" > "$base"
+
+    # +.suffix matches the domain and all its subdomains; plain name is exact.
+    {
+        echo "    fake-ip-filter:"
+        grep -oE "DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT" "$base" \
+            | sed -E 's/^DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT$/        - "+.\1"/' | sort -u
+        grep -oE "DOMAIN,([A-Za-z0-9_.-]+),DIRECT" "$base" \
+            | sed -E 's/^DOMAIN,([A-Za-z0-9_.-]+),DIRECT$/        - "\1"/' | sort -u
+        echo '        - "+.cn"'
+        echo '        - "+.com.cn"'
+        # High-traffic domestic .com sites missing from some subscriptions.
+        for d in baidu.com douyin.com huawei.com; do
+            echo "        - \"+.$d\""
+        done
+    } > "$fip"
+
+    awk '
+    /^dns:[[:space:]]*$/ {
+        print
+        while ((getline l < "/tmp/mihomo_fip") > 0) print l
+        next
+    }
+    { print }
+    ' "$base" > "$CONF_FILE"
+
+    rm -f "$base" "$fip"
+}
+
 start_service() {
     config_load mihomo
     config_get_bool enabled "main" "enabled" 0
@@ -18,10 +65,14 @@ start_service() {
         return 1
     }
 
-    config_get mode "main" "mode" "Rule"
+    # Proxy mode is always rule-based: the UI control was removed on purpose.
+    # Rule mode keeps domestic sites direct while proxying foreign traffic.
+    mode=Rule
     config_get log_level "main" "log_level" "info"
     config_get_bool ipv6 "main" "ipv6" 0
-    config_get_bool allow_lan "main" "allow_lan" 1
+    # Allow LAN is mandatory for the transparent proxy; keep it enabled even
+    # when the control is hidden from the UI.
+    allow_lan=1
     config_get mixed_port "main" "mixed_port" "7890"
     config_get redir_port "main" "redir_port" "7892"
     config_get tproxy_port "main" "tproxy_port" "7893"
@@ -60,6 +111,8 @@ EOF
     [ -f "$CONF_FILE" ] && {
         local _ipv6=$([ "$ipv6" -eq 1 ] && echo true || echo false)
         local _allow_lan=$([ "$allow_lan" -eq 1 ] && echo true || echo false)
+        # mihomo expects lowercase mode values; the LuCI list uses Rule/Global/Direct.
+        mode=$(echo "$mode" | tr 'A-Z' 'a-z')
 
         for keyval in "mode:$mode" "log-level:$log_level" "ipv6:$_ipv6" "allow-lan:$_allow_lan" "mixed-port:$mixed_port" "redir-port:$redir_port" "tproxy-port:$tproxy_port"; do
             local key=$(echo "$keyval" | cut -d: -f1)
@@ -85,10 +138,22 @@ EOF
             sed -i '/^dns:/a\    enhanced-mode: fake-ip' "$CONF_FILE"
         fi
 
+        # iptables redirects LAN DNS to 1053, so mihomo must actually listen
+        # there. Subscription configs often omit this; inject it into the dns
+        # block (4-space indent) if absent.
+        if ! grep -q "^[[:space:]]*listen:" "$CONF_FILE"; then
+            sed -i '/^dns:/a\    listen: 0.0.0.0:1053' "$CONF_FILE"
+        fi
+
         # 确保 bind-address 存在
         if ! grep -q "^bind-address:" "$CONF_FILE"; then
             echo "bind-address: '*'" >> "$CONF_FILE"
         fi
+
+        # Keep domestic domains on real IPs so they stay reachable with
+        # mihomo both on and off; rebuild on every start after subscription
+        # updates replace config.yaml.
+        build_fake_ip_filter
     }
 
     # 同步 iptables.sh 端口
@@ -97,7 +162,27 @@ EOF
         sed -i "s/^MIHOMO_TPROXY_PORT=.*/MIHOMO_TPROXY_PORT=$tproxy_port/" "$FW_SCRIPT"
     }
 
+    # Maintain the CN route set used to bypass the proxy for domestic traffic.
+    # Download once when missing; download failures leave the previous file.
+    CHN_FILE=$CONF_DIR/chnroutes.txt
+    if [ ! -s "$CHN_FILE" ]; then
+        curl -s --connect-timeout 5 --max-time 25 \
+            "https://raw.githubusercontent.com/misakaio/chnroutes2/master/chnroutes.txt" \
+            -o "$CHN_FILE.tmp" 2>/dev/null
+        if [ -s "$CHN_FILE.tmp" ] && grep -qE '^[0-9]' "$CHN_FILE.tmp"; then
+            mv "$CHN_FILE.tmp" "$CHN_FILE"
+        else
+            rm -f "$CHN_FILE.tmp"
+        fi
+    fi
+
     [ -d /sys/class/net/tun ] || modprobe tun 2>/dev/null
+
+    # Install firewall rules synchronously BEFORE the process starts. Doing
+    # this in a delayed background job left a window where mihomo was running
+    # but CN traffic was redirected to its DIRECT dial (which times out here)
+    # and foreign DNS returned real IPs instead of fake ones.
+    [ -x "$FW_SCRIPT" ] && "$FW_SCRIPT" start
 
     procd_open_instance
     procd_set_param command $PROG -d $CONF_DIR -f $CONF_FILE
@@ -112,7 +197,20 @@ EOF
         config_get_bool enabled "main" "enabled" 0
         [ "$enabled" -eq 1 ] || exit 0
         pgrep mihomo >/dev/null 2>&1 || exit 0
-        [ -x "$FW_SCRIPT" ] && "$FW_SCRIPT" start
+        # Restore the node saved in UCI; a plain restart would otherwise fall
+        # back to the subscription's default (usually "自动选择"). Wait until
+        # the API is live before issuing setNode.
+        config_get selected_node "main" "selected_node" ""
+        if [ -n "$selected_node" ]; then
+            local n=0
+            while [ "$n" -lt 20 ]; do
+                pgrep mihomo >/dev/null 2>&1 || break
+                curl -s --connect-timeout 1 --max-time 2 "http://127.0.0.1:9090/version" 2>/dev/null | grep -q '"version"' && break
+                n=$((n + 1))
+                sleep 1
+            done
+            ubus call luci-app-mihomo setNode "{\"name\":\"$selected_node\"}" >/dev/null 2>&1
+        fi
     ) &
 }
 
@@ -122,6 +220,12 @@ stop_service() {
 
 service_triggers() {
     procd_add_reload_trigger "mihomo"
+}
+
+# LuCI "Save & Apply" commits UCI and fires a procd reload. Without a real
+# restart the running process would keep the old mode/ports/log level.
+reload_service() {
+    restart
 }
 
 restart() {

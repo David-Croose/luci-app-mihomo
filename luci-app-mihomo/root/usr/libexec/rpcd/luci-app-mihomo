@@ -1,5 +1,55 @@
 #!/bin/sh
 
+CONF_FILE=/etc/mihomo/config.yaml
+API_BASE=http://127.0.0.1:9090
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# The subscription config names the main select group after the provider,
+# not "Proxies". Resolve it from the running config so we never rewrite the
+# config (rewriting the group name would break every rule referencing it).
+get_proxy_group() {
+    local grp
+    [ -f "$CONF_FILE" ] || { echo "Proxies"; return; }
+    grp=$(awk '
+        /^proxy-groups:/ { ing=1; next }
+        /^rules:/ { ing=0 }
+        ing && /type: select/ {
+            if (match($0, /name: [^,}]+/)) {
+                s = substr($0, RSTART+6, RLENGTH-6)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+                print s; exit
+            }
+        }
+    ' "$CONF_FILE" 2>/dev/null)
+    [ -n "$grp" ] && echo "$grp" || echo "Proxies"
+}
+
+is_info_node() {
+    case "$1" in
+        *剩余流量*|*距离下次重置*|*套餐到期*|*客服邮箱*|*支持AI*|*最新官网*|*建议下载*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_geoip() {
+    local db=/etc/mihomo/geoip.metadb
+    [ -s "$db" ] && [ "$(wc -c < "$db")" -gt 1000000 ] && return 0
+    local url
+    for url in \
+        "https://ghproxy.net/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb" \
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb"; do
+        curl -sSL --connect-timeout 10 --max-time 120 "$url" -o "$db" 2>/dev/null
+        if [ -s "$db" ] && [ "$(wc -c < "$db")" -gt 1000000 ]; then
+            return 0
+        fi
+        rm -f "$db"
+    done
+    return 1
+}
+
 get_status() {
     local proxy_node="Unknown"
     local online="false"
@@ -8,59 +58,185 @@ get_status() {
     local total="0"
     local expire="0"
     local all_nodes_json="[]"
+    local info_lines_json="[]"
 
-    local proxy_info=$(curl -s --connect-timeout 3 http://127.0.0.1:9090/proxies/Proxies 2>/dev/null)
-    if [ -n "$proxy_info" ]; then
-        proxy_node=$(echo "$proxy_info" | jsonfilter -e '@.now' 2>/dev/null || echo "Unknown")
-        case "$proxy_node" in
-            *剩余流量*|*距离下次重置*|*套餐到期*|*客服邮箱*|*支持AI*)
-                proxy_node="Unknown"
-                ;;
-        esac
-        local alive=$(echo "$proxy_info" | jsonfilter -e '@.alive' 2>/dev/null || echo "false")
-        [ "$alive" = "true" ] && online="true"
+    local group
+    group=$(get_proxy_group)
 
-        local all_raw=$(echo "$proxy_info" | jsonfilter -e '@.all[*]' 2>/dev/null)
-
-        all_nodes_json="["
-        while IFS= read -r node; do
-            all_nodes_json="$all_nodes_json\"$node\","
-        done <<EOF
-$(echo "$all_raw" | grep -vF '剩余流量' | grep -vF '距离下次重置' | grep -vF '套餐到期' | grep -vF '客服邮箱' | grep -vF '支持AI')
-EOF
-        all_nodes_json="${all_nodes_json%,}]"
-
-        info_lines_json="["
-        while IFS= read -r node; do
-            info_lines_json="$info_lines_json\"$node\","
-        done <<EOF
-$(echo "$all_raw" | grep -F '剩余流量')
-$(echo "$all_raw" | grep -F '距离下次重置')
-$(echo "$all_raw" | grep -F '套餐到期')
-$(echo "$all_raw" | grep -F '客服邮箱')
-$(echo "$all_raw" | grep -F '支持AI')
-EOF
-        info_lines_json="${info_lines_json%,}]"
+    local proxy_info=""
+    local api_attempt=0
+    # Wait for the API only while mihomo is actually running. After a node
+    # switch the process restarts and loading the GeoIP database takes a few
+    # seconds, but when the service is disabled there is no API to wait for;
+    # skipping the loop keeps the LuCI first paint fast in the off state.
+    local svc_enabled=0
+    svc_enabled=$(uci get mihomo.main.enabled 2>/dev/null)
+    if [ "$svc_enabled" = "1" ] && pgrep mihomo >/dev/null 2>&1; then
+        while [ "$api_attempt" -lt 15 ]; do
+            proxy_info=$(curl -s --connect-timeout 1 --max-time 2 "$API_BASE/proxies/$group" 2>/dev/null)
+            [ -n "$proxy_info" ] && echo "$proxy_info" | jsonfilter -e '@.all' >/dev/null 2>&1 && break
+            proxy_info=""
+            api_attempt=$((api_attempt + 1))
+            sleep 1
+        done
     fi
 
-    local sub_url=$(uci get mihomo.main.subscribe_url 2>/dev/null)
+    if [ -n "$proxy_info" ] && echo "$proxy_info" | jsonfilter -e '@.all' >/dev/null 2>&1; then
+        local now alive all_raw
+        now=$(echo "$proxy_info" | jsonfilter -e '@.now' 2>/dev/null)
+        alive=$(echo "$proxy_info" | jsonfilter -e '@.alive' 2>/dev/null)
+        [ -n "$now" ] && proxy_node="$now"
+        [ "$alive" = "true" ] && online="true"
+        is_info_node "$proxy_node" && proxy_node="Unknown"
+
+        all_raw=$(echo "$proxy_info" | jsonfilter -e '@.all[*]' 2>/dev/null)
+
+        all_nodes_json="["
+        info_lines_json="["
+        local first_node=1 first_info=1 node esc
+        while IFS= read -r node; do
+            [ -z "$node" ] && continue
+            esc=$(json_escape "$node")
+            if is_info_node "$node"; then
+                [ "$first_info" -eq 0 ] && info_lines_json="$info_lines_json,"
+                info_lines_json="$info_lines_json\"$esc\""
+                first_info=0
+            else
+                [ "$first_node" -eq 0 ] && all_nodes_json="$all_nodes_json,"
+                all_nodes_json="$all_nodes_json\"$esc\""
+                first_node=0
+            fi
+        done <<EOF
+$all_raw
+EOF
+        all_nodes_json="$all_nodes_json]"
+        info_lines_json="$info_lines_json]"
+    fi
+
+    local sub_url
+    sub_url=$(uci get mihomo.main.subscribe_url 2>/dev/null)
+    local cache_file="/etc/mihomo/subinfo.cache"
     if [ -n "$sub_url" ]; then
-        local sub_info=$(curl -sI --connect-timeout 5 -L -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" 2>/dev/null | grep -i "subscription-userinfo" | sed 's/.*: //')
+        local sub_info=""
+        local attempt=0
+        # The provider occasionally drops the whole connection, not just the
+        # header, so retry a few times before falling back to cached values.
+        # With mihomo disabled the counters are static and the 5s UI poll only
+        # reads the cache anyway; skip the network header entirely in that
+        # state so the LuCI first paint never waits on a slow provider.
+        if [ "$svc_enabled" = "1" ]; then
+            while [ "$attempt" -lt 4 ] && [ -z "$sub_info" ]; do
+                sub_info=$(curl -sI --connect-timeout 4 --max-time 10 -L -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" 2>/dev/null | grep -i "subscription-userinfo" | sed 's/.*: //')
+                attempt=$((attempt + 1))
+            done
+        fi
+
+        local cached_upload="" cached_download="" cached_total="" cached_expire=""
+        if [ -f "$cache_file" ]; then
+            cached_upload=$(grep '^upload=' "$cache_file" | cut -d= -f2)
+            cached_download=$(grep '^download=' "$cache_file" | cut -d= -f2)
+            cached_total=$(grep '^total=' "$cache_file" | cut -d= -f2)
+            cached_expire=$(grep '^expire=' "$cache_file" | cut -d= -f2)
+        fi
+
+        upload=""; download=""; total=""; expire=""
         if [ -n "$sub_info" ]; then
             upload=$(echo "$sub_info" | grep -o 'upload=[0-9]*' | cut -d= -f2)
             download=$(echo "$sub_info" | grep -o 'download=[0-9]*' | cut -d= -f2)
             total=$(echo "$sub_info" | grep -o 'total=[0-9]*' | cut -d= -f2)
             expire=$(echo "$sub_info" | grep -o 'expire=[0-9]*' | cut -d= -f2)
         fi
+        # Per-field fallback keeps the UI populated during provider outages.
+        [ -z "$upload" ] && upload="$cached_upload"
+        [ -z "$download" ] && download="$cached_download"
+        [ -z "$total" ] && total="$cached_total"
+        [ -z "$expire" ] && expire="$cached_expire"
+        [ -z "$upload" ] && upload="0"
+        [ -z "$download" ] && download="0"
+        [ -z "$total" ] && total="0"
+        [ -z "$expire" ] && expire="0"
+
+        if [ "$expire" != "0" ] && [ "$total" != "0" ]; then
+            printf 'upload=%s\ndownload=%s\ntotal=%s\nexpire=%s\n' \
+                "$upload" "$download" "$total" "$expire" > "$cache_file" 2>/dev/null
+        fi
     fi
 
-    printf '{"proxy_node":"%s","online":%s,"upload":"%s","download":"%s","total":"%s","expire":"%s","all_nodes":%s,"info_lines":%s}' "$proxy_node" "$online" "$upload" "$download" "$total" "$expire" "$all_nodes_json" "$info_lines_json"
+    printf '{"proxy_node":"%s","online":%s,"upload":"%s","download":"%s","total":"%s","expire":"%s","all_nodes":%s,"info_lines":%s}' \
+        "$(json_escape "$proxy_node")" "$online" "$upload" "$download" "$total" "$expire" \
+        "$all_nodes_json" "$info_lines_json"
+}
+
+# Lightweight status for the 5-second UI poll: one short API read plus the
+# cached subscription info. No HEAD request, no long API wait loop.
+quick_status() {
+    local proxy_node="Unknown"
+    local online="false"
+    local upload="0" download="0" total="0" expire="0"
+    local all_nodes_json="[]"
+    local info_lines_json="[]"
+
+    local group
+    group=$(get_proxy_group)
+    local proxy_info
+    proxy_info=$(curl -s --connect-timeout 1 --max-time 2 "$API_BASE/proxies/$group" 2>/dev/null)
+
+    if [ -n "$proxy_info" ] && echo "$proxy_info" | jsonfilter -e '@.all' >/dev/null 2>&1; then
+        local now alive all_raw
+        now=$(echo "$proxy_info" | jsonfilter -e '@.now' 2>/dev/null)
+        alive=$(echo "$proxy_info" | jsonfilter -e '@.alive' 2>/dev/null)
+        [ -n "$now" ] && proxy_node="$now"
+        [ "$alive" = "true" ] && online="true"
+        is_info_node "$proxy_node" && proxy_node="Unknown"
+
+        all_raw=$(echo "$proxy_info" | jsonfilter -e '@.all[*]' 2>/dev/null)
+        all_nodes_json="["
+        info_lines_json="["
+        local first_node=1 first_info=1 node esc
+        while IFS= read -r node; do
+            [ -z "$node" ] && continue
+            esc=$(json_escape "$node")
+            if is_info_node "$node"; then
+                [ "$first_info" -eq 0 ] && info_lines_json="$info_lines_json,"
+                info_lines_json="$info_lines_json\"$esc\""
+                first_info=0
+            else
+                [ "$first_node" -eq 0 ] && all_nodes_json="$all_nodes_json,"
+                all_nodes_json="$all_nodes_json\"$esc\""
+                first_node=0
+            fi
+        done <<EOF
+$all_raw
+EOF
+        all_nodes_json="$all_nodes_json]"
+        info_lines_json="$info_lines_json]"
+    fi
+
+    local cache_file="/etc/mihomo/subinfo.cache"
+    if [ -f "$cache_file" ]; then
+        upload=$(grep '^upload=' "$cache_file" | cut -d= -f2)
+        download=$(grep '^download=' "$cache_file" | cut -d= -f2)
+        total=$(grep '^total=' "$cache_file" | cut -d= -f2)
+        expire=$(grep '^expire=' "$cache_file" | cut -d= -f2)
+        [ -z "$upload" ] && upload="0"
+        [ -z "$download" ] && download="0"
+        [ -z "$total" ] && total="0"
+        [ -z "$expire" ] && expire="0"
+    fi
+
+    printf '{"proxy_node":"%s","online":%s,"upload":"%s","download":"%s","total":"%s","expire":"%s","all_nodes":%s,"info_lines":%s}' \
+        "$(json_escape "$proxy_node")" "$online" "$upload" "$download" "$total" "$expire" \
+        "$all_nodes_json" "$info_lines_json"
 }
 
 set_node() {
     local name="$1"
+    local group
+    group=$(get_proxy_group)
     if [ -n "$name" ]; then
-        curl -s -X PUT -H "Content-Type: application/json" -d "{\"name\":\"$name\"}" http://127.0.0.1:9090/proxies/Proxies >/dev/null 2>&1
+        curl -s -X PUT -H "Content-Type: application/json" \
+            -d "{\"name\":\"$(json_escape "$name")\"}" \
+            "$API_BASE/proxies/$group" >/dev/null 2>&1
     fi
     echo '{"result":"ok"}'
 }
@@ -73,11 +249,9 @@ update_subscription() {
         return
     fi
 
-    # Save URL to UCI if provided via parameter
-    if [ -n "$1" ]; then
-        uci set mihomo.main.subscribe_url="$1"
-        uci commit mihomo
-    fi
+    uci set mihomo.main.subscribe_url="$sub_url"
+    uci set mihomo.main.enabled=1
+    uci commit mihomo
 
     local tmp_file="/tmp/mihomo_sub.yaml"
     if ! curl -sL --connect-timeout 10 -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" -o "$tmp_file" 2>/dev/null; then
@@ -90,7 +264,6 @@ update_subscription() {
         return
     fi
 
-    # If not YAML, try base64 decode
     if ! grep -q '^proxies:' "$tmp_file"; then
         local decoded="/tmp/mihomo_sub_decoded.yaml"
         base64 -d "$tmp_file" > "$decoded" 2>/dev/null
@@ -105,37 +278,35 @@ update_subscription() {
     cp /etc/mihomo/config.yaml /etc/mihomo/config.yaml.bak 2>/dev/null
     cp "$tmp_file" /etc/mihomo/config.yaml
 
-    # Ensure first proxy-group is named Proxies for UI consistency
-    if ! grep -q 'name: Proxies' /etc/mihomo/config.yaml; then
-        awk '
-            /^proxy-groups:/{in_groups=1}
-            in_groups {
-                if (/{ name:/) {
-                    sub(/{ name: [^,]*,/, "{ name: Proxies,")
-                    in_groups=0
-                } else if (/^  - name:/) {
-                    sub(/^  - name:.*/, "  - name: Proxies")
-                    in_groups=0
-                }
-            }
-            {print}
-        ' /etc/mihomo/config.yaml > /tmp/mihomo_cfg_fixed.yaml && mv /tmp/mihomo_cfg_fixed.yaml /etc/mihomo/config.yaml
-    fi
+    # A corrupt/missing MMDB makes mihomo block at startup instead of
+    # serving the API, which leaves the node list permanently empty.
+    ensure_geoip
 
     /etc/init.d/mihomo restart >/dev/null 2>&1
 
-    # Wait for mihomo API to be ready before returning
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-        if curl -s --connect-timeout 1 http://127.0.0.1:9090/proxies/Proxies >/dev/null 2>&1; then
+    local i=0
+    while [ "$i" -lt 30 ]; do
+        if curl -s --connect-timeout 1 "$API_BASE/version" >/dev/null 2>&1; then
             break
         fi
+        i=$((i + 1))
         sleep 1
     done
+    if ! curl -s --connect-timeout 1 "$API_BASE/version" >/dev/null 2>&1; then
+        echo '{"result":"error","message":"Mihomo failed to start after subscription update"}'
+        return
+    fi
 
-    # Switch to first real node (skip fake info nodes)
-    local first_real=$(curl -s http://127.0.0.1:9090/proxies/Proxies | jsonfilter -e '@.all[*]' 2>/dev/null | grep -vF '剩余流量' | grep -vF '距离下次重置' | grep -vF '套餐到期' | grep -vF '客服邮箱' | grep -vF '支持AI' | head -n 1)
+    local group first_real
+    group=$(get_proxy_group)
+    first_real=$(curl -s "$API_BASE/proxies/$group" | jsonfilter -e '@.all[*]' 2>/dev/null \
+        | grep -vF '剩余流量' | grep -vF '距离下次重置' | grep -vF '套餐到期' \
+        | grep -vF '客服邮箱' | grep -vF '支持AI' | grep -vF '最新官网' | grep -vF '建议下载' \
+        | grep -vF '自动选择' | grep -vF '故障转移' | grep -vF "$group" | head -n 1)
     if [ -n "$first_real" ]; then
-        curl -s -X PUT -H "Content-Type: application/json" -d "{\"name\":\"$first_real\"}" http://127.0.0.1:9090/proxies/Proxies >/dev/null 2>&1
+        curl -s -X PUT -H "Content-Type: application/json" \
+            -d "{\"name\":\"$(json_escape "$first_real")\"}" \
+            "$API_BASE/proxies/$group" >/dev/null 2>&1
     fi
 
     echo '{"result":"ok"}'
@@ -143,12 +314,15 @@ update_subscription() {
 
 case "$1" in
     list)
-        echo '{"getStatus":{},"setNode":{"name":"String"},"updateSubscription":{"subscribe_url":"String"}}'
+        echo '{"getStatus":{},"quickStatus":{},"setNode":{"name":"String"},"updateSubscription":{"subscribe_url":"String"}}'
         ;;
     call)
         case "$2" in
             getStatus)
                 get_status
+                ;;
+            quickStatus)
+                quick_status
                 ;;
             setNode)
                 read -r input
