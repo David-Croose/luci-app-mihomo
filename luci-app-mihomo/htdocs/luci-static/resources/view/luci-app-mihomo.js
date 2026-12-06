@@ -64,7 +64,13 @@ return view.extend({
         // can refresh them in place without a full page reload.
         var state = data;
 
-        m = new form.Map('mihomo', _('Mihomo Proxy'), _('Transparent proxy based on mihomo (Clash Meta).'));
+        // Keep the IPv6 warning in the map description so it uses the same
+        // font as the subtitle above the form.
+        m = new form.Map('mihomo', _('Mihomo Proxy'), [
+            _('Transparent proxy based on mihomo (Clash Meta).'),
+            E('br'),
+            _('mihomo下挂终端不能上网时，请确认本路由器的LAN口的IPv6已关闭')
+        ]);
         s = m.section(form.NamedSection, 'main', 'mihomo');
         s.anonymous = true;
 

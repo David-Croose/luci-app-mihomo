@@ -3,6 +3,23 @@
 CONF_FILE=/etc/mihomo/config.yaml
 API_BASE=http://127.0.0.1:9090
 
+# After jffs2reset the board clock can come back to the firmware build date.
+# HTTPS downloads then fail certificate validation even though the provider is
+# healthy. Do not block the ubus call waiting for NTP: kick the daemon once and
+# use -k for this one download so a factory-reset router can update in time.
+CURL_TLS_OPTS=""
+wait_for_time() {
+    local year
+    year=$(date +%Y 2>/dev/null)
+    if [ "${year:-0}" -ge 2025 ] 2>/dev/null; then
+        CURL_TLS_OPTS=""
+        return 0
+    fi
+    CURL_TLS_OPTS="-k"
+    /etc/init.d/sysntpd restart >/dev/null 2>&1
+    return 0
+}
+
 json_escape() {
     printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
@@ -37,15 +54,24 @@ is_info_node() {
 ensure_geoip() {
     local db=/etc/mihomo/geoip.metadb
     [ -s "$db" ] && [ "$(wc -c < "$db")" -gt 1000000 ] && return 0
-    local url
+    local url attempt
+    # jsdelivr is reachable in seconds here; ghproxy stalls mid-transfer,
+    # which blocks the whole ubus update call until rpcd times out. Retry the
+    # fast source first and keep ghproxy as a short last resort.
     for url in \
-        "https://ghproxy.net/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb" \
-        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb"; do
-        curl -sSL --connect-timeout 10 --max-time 120 "$url" -o "$db" 2>/dev/null
-        if [ -s "$db" ] && [ "$(wc -c < "$db")" -gt 1000000 ]; then
-            return 0
-        fi
-        rm -f "$db"
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb" \
+        "https://ghproxy.net/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb"; do
+        attempt=0
+        while [ "$attempt" -lt 2 ]; do
+            curl -sSL $CURL_TLS_OPTS --noproxy '*' --connect-timeout 5 --max-time 8 "$url" -o "$db" 2>/dev/null
+            if [ -s "$db" ] && [ "$(wc -c < "$db")" -gt 1000000 ]; then
+                return 0
+            fi
+            rm -f "$db"
+            attempt=$((attempt + 1))
+            [ "$url" = "https://ghproxy.net/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb" ] && break
+            [ "$attempt" -lt 2 ] && sleep 1
+        done
     done
     return 1
 }
@@ -73,7 +99,7 @@ get_status() {
     svc_enabled=$(uci get mihomo.main.enabled 2>/dev/null)
     if [ "$svc_enabled" = "1" ] && pgrep mihomo >/dev/null 2>&1; then
         while [ "$api_attempt" -lt 15 ]; do
-            proxy_info=$(curl -s --connect-timeout 1 --max-time 2 "$API_BASE/proxies/$group" 2>/dev/null)
+            proxy_info=$(curl -s --noproxy '*' --connect-timeout 1 --max-time 2 "$API_BASE/proxies/$group" 2>/dev/null)
             [ -n "$proxy_info" ] && echo "$proxy_info" | jsonfilter -e '@.all' >/dev/null 2>&1 && break
             proxy_info=""
             api_attempt=$((api_attempt + 1))
@@ -126,7 +152,7 @@ EOF
         # state so the LuCI first paint never waits on a slow provider.
         if [ "$svc_enabled" = "1" ]; then
             while [ "$attempt" -lt 4 ] && [ -z "$sub_info" ]; do
-                sub_info=$(curl -sI --connect-timeout 4 --max-time 10 -L -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" 2>/dev/null | grep -i "subscription-userinfo" | sed 's/.*: //')
+                sub_info=$(curl -sI $CURL_TLS_OPTS --noproxy '*' --connect-timeout 4 --max-time 10 -L -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" 2>/dev/null | grep -i "subscription-userinfo" | sed 's/.*: //')
                 attempt=$((attempt + 1))
             done
         fi
@@ -179,7 +205,7 @@ quick_status() {
     local group
     group=$(get_proxy_group)
     local proxy_info
-    proxy_info=$(curl -s --connect-timeout 1 --max-time 2 "$API_BASE/proxies/$group" 2>/dev/null)
+    proxy_info=$(curl -s --noproxy '*' --connect-timeout 1 --max-time 2 "$API_BASE/proxies/$group" 2>/dev/null)
 
     if [ -n "$proxy_info" ] && echo "$proxy_info" | jsonfilter -e '@.all' >/dev/null 2>&1; then
         local now alive all_raw
@@ -234,9 +260,13 @@ set_node() {
     local group
     group=$(get_proxy_group)
     if [ -n "$name" ]; then
-        curl -s -X PUT -H "Content-Type: application/json" \
+        curl -s --noproxy '*' -X PUT -H "Content-Type: application/json" \
             -d "{\"name\":\"$(json_escape "$name")\"}" \
             "$API_BASE/proxies/$group" >/dev/null 2>&1
+        # Drop the proxied connections that are still open. Without this the
+        # browser keeps its established sockets on the previous node, so a
+        # switch looks like it had no effect until those sockets time out.
+        curl -s --noproxy '*' -X DELETE "$API_BASE/connections" >/dev/null 2>&1
     fi
     echo '{"result":"ok"}'
 }
@@ -249,18 +279,35 @@ update_subscription() {
         return
     fi
 
+    CURL_TLS_OPTS=""
+    wait_for_time
+
     uci set mihomo.main.subscribe_url="$sub_url"
     uci set mihomo.main.enabled=1
     uci commit mihomo
 
     local tmp_file="/tmp/mihomo_sub.yaml"
-    if ! curl -sL --connect-timeout 10 -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" -o "$tmp_file" 2>/dev/null; then
-        echo '{"result":"error","message":"Failed to download subscription"}'
-        return
-    fi
-
-    if [ ! -s "$tmp_file" ]; then
-        echo '{"result":"error","message":"Empty subscription content"}'
+    local sub_attempt=0 sub_rc=1
+    rm -f "$tmp_file"
+    while [ "$sub_attempt" -lt 3 ]; do
+        curl -sL $CURL_TLS_OPTS --noproxy '*' --connect-timeout 5 --max-time 6 \
+            -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" -o "$tmp_file" 2>/dev/null
+        sub_rc=$?
+        [ "$sub_rc" -eq 0 ] && [ -s "$tmp_file" ] && break
+        sub_attempt=$((sub_attempt + 1))
+        [ "$sub_attempt" -lt 3 ] && sleep 1
+    done
+    if [ "$sub_rc" -ne 0 ] || [ ! -s "$tmp_file" ]; then
+        # Surface the curl failure reason: "update failed" alone hides the
+        # common case where the WAN has no lease and DNS never resolves.
+        local why="download failed"
+        case "$sub_rc" in
+            6) why="DNS resolve failed, check WAN/internet" ;;
+            7) why="connect failed, WAN may be down" ;;
+            28) why="download timeout" ;;
+            35|51|58|59|60|77|83) why="TLS error, check system time" ;;
+        esac
+        echo "{\"result\":\"error\",\"message\":\"$why (curl rc=$sub_rc)\"}"
         return
     fi
 
@@ -284,29 +331,31 @@ update_subscription() {
 
     /etc/init.d/mihomo restart >/dev/null 2>&1
 
-    local i=0
-    while [ "$i" -lt 30 ]; do
-        if curl -s --connect-timeout 1 "$API_BASE/version" >/dev/null 2>&1; then
+    # Do not hold the ubus call while mihomo loads its MMDB and rule set.
+    # The LuCI callback immediately calls getStatus(), which already waits for
+    # the API and rebuilds the node list once it is ready.
+    local i=0 api_ready=0
+    while [ "$i" -lt 5 ]; do
+        if curl -s --noproxy '*' --connect-timeout 1 --max-time 1 "$API_BASE/version" >/dev/null 2>&1; then
+            api_ready=1
             break
         fi
         i=$((i + 1))
         sleep 1
     done
-    if ! curl -s --connect-timeout 1 "$API_BASE/version" >/dev/null 2>&1; then
-        echo '{"result":"error","message":"Mihomo failed to start after subscription update"}'
-        return
-    fi
 
     local group first_real
-    group=$(get_proxy_group)
-    first_real=$(curl -s "$API_BASE/proxies/$group" | jsonfilter -e '@.all[*]' 2>/dev/null \
-        | grep -vF '剩余流量' | grep -vF '距离下次重置' | grep -vF '套餐到期' \
-        | grep -vF '客服邮箱' | grep -vF '支持AI' | grep -vF '最新官网' | grep -vF '建议下载' \
-        | grep -vF '自动选择' | grep -vF '故障转移' | grep -vF "$group" | head -n 1)
-    if [ -n "$first_real" ]; then
-        curl -s -X PUT -H "Content-Type: application/json" \
-            -d "{\"name\":\"$(json_escape "$first_real")\"}" \
-            "$API_BASE/proxies/$group" >/dev/null 2>&1
+    if [ "$api_ready" -eq 1 ]; then
+        group=$(get_proxy_group)
+        first_real=$(curl -s --noproxy '*' "$API_BASE/proxies/$group" | jsonfilter -e '@.all[*]' 2>/dev/null \
+            | grep -vF '剩余流量' | grep -vF '距离下次重置' | grep -vF '套餐到期' \
+            | grep -vF '客服邮箱' | grep -vF '支持AI' | grep -vF '最新官网' | grep -vF '建议下载' \
+            | grep -vF '自动选择' | grep -vF '故障转移' | grep -vF "$group" | head -n 1)
+        if [ -n "$first_real" ]; then
+            curl -s --noproxy '*' -X PUT -H "Content-Type: application/json" \
+                -d "{\"name\":\"$(json_escape "$first_real")\"}" \
+                "$API_BASE/proxies/$group" >/dev/null 2>&1
+        fi
     fi
 
     echo '{"result":"ok"}'

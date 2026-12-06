@@ -16,9 +16,16 @@ FW_SCRIPT=$CONF_DIR/iptables.sh
 # address becomes unreachable, so domestic sites such as qq.com break even
 # though they should work regardless of mihomo's state. Domestic domains must
 # resolve to real IPs at the DNS layer; only proxied domains keep fake IPs.
+indent_spaces() {
+    local n=$1 s=''
+    while [ "${#s}" -lt "$n" ]; do s="$s "; done
+    printf '%s' "$s"
+}
+
 build_fake_ip_filter() {
     local base=/tmp/mihomo_conf_base
     local fip=/tmp/mihomo_fip
+    local pad listpad pad_s list_s d
     [ -f "$CONF_FILE" ] || return 1
 
     # Remove any previous filter block (key line plus the list below it).
@@ -30,20 +37,39 @@ build_fake_ip_filter() {
     { print }
     ' "$CONF_FILE" > "$base"
 
+    [ -s "$base" ] || return 1
+
+    # Subscriptions indent the children of "dns:" differently (2 spaces is the
+    # common case, our own template uses 4). Never hardcode it: a mismatch
+    # makes the whole document unparsable and mihomo dies with
+    # "yaml: did not find expected key", so the service never starts.
+    pad=$(awk '
+    /^dns:[[:space:]]*$/ { ind=1; next }
+    ind && /^[[:space:]]*$/ { next }
+    ind && /^[[:space:]]*#/ { next }
+    ind { match($0, /^[[:space:]]*/); print RLENGTH + 0; exit }
+    ' "$base" 2>/dev/null)
+
+    case "$pad" in
+        ''|*[!0-9]*) pad=2 ;;
+    esac
+    [ "$pad" -ge 1 ] 2>/dev/null || pad=2
+    listpad=$((pad + 2))
+    pad_s=$(indent_spaces "$pad")
+    list_s=$(indent_spaces "$listpad")
+
     # +.suffix matches the domain and all its subdomains; plain name is exact.
     {
-        echo "    fake-ip-filter:"
-        grep -oE "DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT" "$base" \
-            | sed -E 's/^DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT$/        - "+.\1"/' | sort -u
-        grep -oE "DOMAIN,([A-Za-z0-9_.-]+),DIRECT" "$base" \
-            | sed -E 's/^DOMAIN,([A-Za-z0-9_.-]+),DIRECT$/        - "\1"/' | sort -u
-        echo '        - "+.cn"'
-        echo '        - "+.com.cn"'
-        # High-traffic domestic .com sites missing from some subscriptions.
-        for d in baidu.com douyin.com huawei.com; do
-            echo "        - \"+.$d\""
-        done
-    } > "$fip"
+        printf '%s%s\n' "$pad_s" 'fake-ip-filter:'
+        grep -oE "DOMAIN-SUFFIX,[A-Za-z0-9_.-]+,DIRECT" "$base" 2>/dev/null \
+            | sed -E 's/^DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT$/\1/' | sort -u
+        grep -oE "DOMAIN,[A-Za-z0-9_.-]+,DIRECT" "$base" 2>/dev/null \
+            | sed -E 's/^DOMAIN,([A-Za-z0-9_.-]+),DIRECT$/\1/' | sort -u
+        printf '%s\n' cn com.cn baidu.com douyin.com huawei.com
+    } | awk -v pad="$pad_s" -v lpad="$list_s" '
+        NR == 1 { print; next }
+        length($0) > 0 { print lpad "- \"+" $0 "\"" }
+    ' > "$fip"
 
     awk '
     /^dns:[[:space:]]*$/ {
@@ -52,12 +78,42 @@ build_fake_ip_filter() {
         next
     }
     { print }
-    ' "$base" > "$CONF_FILE"
+    ' "$base" > "$fip.conf"
 
-    rm -f "$base" "$fip"
+    # Never install a config we could not rewrite; a broken YAML is worse than
+    # a missing filter block.
+    if [ -s "$fip.conf" ] && grep -q "^dns:" "$fip.conf" && grep -q "fake-ip-filter:" "$fip.conf"; then
+        mv "$fip.conf" "$CONF_FILE"
+    fi
+
+    rm -f "$base" "$fip" "$fip.conf"
+}
+
+# A factory reset removes the MMDB from the overlay. Subscription configs
+# that use GeoIP rules fail to parse without it, so fetch it before starting
+# mihomo instead of waiting for the LuCI update action.
+ensure_geoip() {
+    local db=/etc/mihomo/geoip.metadb
+    [ -s "$db" ] && [ "$(wc -c < "$db")" -gt 1000000 ] && return 0
+    local url
+    for url in \
+        "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb" \
+        "https://ghproxy.net/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/release/geoip.metadb"; do
+        curl -sSL $CURL_TLS_OPTS --noproxy '*' --connect-timeout 5 --max-time 8 "$url" -o "$db" 2>/dev/null
+        if [ -s "$db" ] && [ "$(wc -c < "$db")" -gt 1000000 ]; then
+            return 0
+        fi
+        rm -f "$db"
+    done
+    return 1
 }
 
 start_service() {
+    CURL_TLS_OPTS=""
+    local year
+    year=$(date +%Y 2>/dev/null)
+    [ "${year:-0}" -ge 2025 ] 2>/dev/null || CURL_TLS_OPTS="-k"
+
     config_load mihomo
     config_get_bool enabled "main" "enabled" 0
     [ "$enabled" -eq 1 ] || {
@@ -162,11 +218,14 @@ EOF
         sed -i "s/^MIHOMO_TPROXY_PORT=.*/MIHOMO_TPROXY_PORT=$tproxy_port/" "$FW_SCRIPT"
     }
 
+    # Fetch the MMDB before the process starts so GeoIP rules can be parsed.
+    ensure_geoip
+
     # Maintain the CN route set used to bypass the proxy for domestic traffic.
     # Download once when missing; download failures leave the previous file.
     CHN_FILE=$CONF_DIR/chnroutes.txt
     if [ ! -s "$CHN_FILE" ]; then
-        curl -s --connect-timeout 5 --max-time 25 \
+        curl -s $CURL_TLS_OPTS --noproxy '*' --connect-timeout 3 --max-time 5 \
             "https://raw.githubusercontent.com/misakaio/chnroutes2/master/chnroutes.txt" \
             -o "$CHN_FILE.tmp" 2>/dev/null
         if [ -s "$CHN_FILE.tmp" ] && grep -qE '^[0-9]' "$CHN_FILE.tmp"; then
@@ -205,7 +264,7 @@ EOF
             local n=0
             while [ "$n" -lt 20 ]; do
                 pgrep mihomo >/dev/null 2>&1 || break
-                curl -s --connect-timeout 1 --max-time 2 "http://127.0.0.1:9090/version" 2>/dev/null | grep -q '"version"' && break
+                curl -s --noproxy '*' --connect-timeout 1 --max-time 2 "http://127.0.0.1:9090/version" 2>/dev/null | grep -q '"version"' && break
                 n=$((n + 1))
                 sleep 1
             done
@@ -215,7 +274,18 @@ EOF
 }
 
 stop_service() {
-    [ -x "$FW_SCRIPT" ] && "$FW_SCRIPT" stop
+    # A restart (update, node switch, reload) rebuilds the proxy chains. Keep
+    # the DNS redirect installed across that gap: handing LAN DNS back to the
+    # WAN resolver for a few seconds is what lets a poisoned answer into client
+    # caches, so foreign sites break afterwards. Only a real stop removes it.
+    local stop_enabled=0
+    config_load mihomo
+    config_get_bool stop_enabled "main" "enabled" 0
+    if [ "$stop_enabled" -eq 1 ]; then
+        [ -x "$FW_SCRIPT" ] && "$FW_SCRIPT" stop_rules
+    else
+        [ -x "$FW_SCRIPT" ] && "$FW_SCRIPT" stop
+    fi
 }
 
 service_triggers() {

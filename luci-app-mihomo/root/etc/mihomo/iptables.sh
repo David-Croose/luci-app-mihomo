@@ -64,10 +64,11 @@ start_rules() {
 }
 
 stop_rules() {
-    # remove PREROUTING references
+    # Remove the proxy chains but keep the DNS redirect. A restart rebuilds
+    # these rules; if the redirect disappeared in between, clients would query
+    # the WAN resolver and cache a poisoned answer for minutes, which is what
+    # made YouTube work once and then fail after a node switch.
     iptables -t nat -D PREROUTING -p tcp -j MIHOMO 2>/dev/null
-    iptables -t nat -D PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 1053 2>/dev/null
-    iptables -t nat -D PREROUTING -p tcp --dport 53 -j REDIRECT --to-ports 1053 2>/dev/null
 
     iptables -t mangle -D PREROUTING -p udp -j MIHOMO 2>/dev/null
 
@@ -83,12 +84,23 @@ stop_rules() {
     # keep the ipset for faster restarts; it is rebuilt from CHN_FILE if lost
 }
 
+stop_dns() {
+    # Only drop the DNS redirect when mihomo is really turned off, so LAN DNS
+    # falls back to dnsmasq and the router still resolves domestic names.
+    iptables -t nat -D PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 1053 2>/dev/null
+    iptables -t nat -D PREROUTING -p tcp --dport 53 -j REDIRECT --to-ports 1053 2>/dev/null
+}
+
 case "$1" in
     start)
         stop_rules
         start_rules
         ;;
     stop)
+        stop_rules
+        stop_dns
+        ;;
+    stop_rules)
         stop_rules
         ;;
     restart)
