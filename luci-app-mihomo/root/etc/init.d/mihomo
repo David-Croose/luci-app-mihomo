@@ -58,18 +58,20 @@ build_fake_ip_filter() {
     pad_s=$(indent_spaces "$pad")
     list_s=$(indent_spaces "$listpad")
 
-    # +.suffix matches the domain and all its subdomains; plain name is exact.
+    # "+.suffix" matches the suffix itself and all its subdomains; a bare name
+    # is an exact match only. The dot matters: "+suffix" (without the dot)
+    # only matches subdomains, so qq.com itself still got a fake IP
+    # (198.18.x.x) and ICMP to it timed out while mihomo was running.
     {
         printf '%s%s\n' "$pad_s" 'fake-ip-filter:'
-        grep -oE "DOMAIN-SUFFIX,[A-Za-z0-9_.-]+,DIRECT" "$base" 2>/dev/null \
-            | sed -E 's/^DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT$/\1/' | sort -u
-        grep -oE "DOMAIN,[A-Za-z0-9_.-]+,DIRECT" "$base" 2>/dev/null \
-            | sed -E 's/^DOMAIN,([A-Za-z0-9_.-]+),DIRECT$/\1/' | sort -u
-        printf '%s\n' cn com.cn baidu.com douyin.com huawei.com
-    } | awk -v pad="$pad_s" -v lpad="$list_s" '
-        NR == 1 { print; next }
-        length($0) > 0 { print lpad "- \"+" $0 "\"" }
-    ' > "$fip"
+        {
+            grep -oE "DOMAIN-SUFFIX,[A-Za-z0-9_.-]+,DIRECT" "$base" 2>/dev/null \
+                | sed -E 's/^DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT$/"+.\1"/'
+            grep -oE "DOMAIN,[A-Za-z0-9_.-]+,DIRECT" "$base" 2>/dev/null \
+                | sed -E 's/^DOMAIN,([A-Za-z0-9_.-]+),DIRECT$/"\1"/'
+            printf '%s\n' '"+.cn"' '"+.com.cn"' '"+.baidu.com"' '"+.douyin.com"' '"+.huawei.com"'
+        } | LC_ALL=C sort -u | awk -v lpad="$list_s" '{ print lpad "- " $0 }'
+    } > "$fip"
 
     awk '
     /^dns:[[:space:]]*$/ {
