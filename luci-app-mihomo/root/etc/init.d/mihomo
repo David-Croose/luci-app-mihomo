@@ -91,6 +91,207 @@ build_fake_ip_filter() {
     rm -f "$base" "$fip" "$fip.conf"
 }
 
+# Rewrite the subscription's DNS resolvers. Subscriptions mix plaintext
+# UDP/TCP DNS (223.5.5.5, 119.29.29.29, ...) with DoH. mihomo queries all of
+# them concurrently and takes the fastest reply, which in this network is the
+# forged plaintext answer. TCP proxy traffic hides that (the domain is passed
+# to the proxy), but TPROXY'd UDP (QUIC/HTTP3) requires a local lookup first,
+# so phones get sent to bogus IPs and YouTube stalls. Keep encrypted DoH for
+# domestic/direct lookups and resolve foreign answers through the proxy with
+# DoH (#RULES) as a clean fallback. Idempotent: strips any previous resolver
+# settings from the dns block on every start/reload/subscription update.
+build_dns_config() {
+    local base=/tmp/mihomo_dns_base
+    local out=/tmp/mihomo_dns_out
+    local block=/tmp/mihomo_dns_block
+    local doms=/tmp/mihomo_dns_doms
+    local pad pad_s d
+    [ -f "$CONF_FILE" ] || return 1
+
+    pad=$(awk '
+    /^dns:[[:space:]]*$/ { ind=1; next }
+    ind && /^[[:space:]]*$/ { next }
+    ind && /^[[:space:]]*#/ { next }
+    ind { match($0, /^[[:space:]]*/); print RLENGTH + 0; exit }
+    ' "$CONF_FILE" 2>/dev/null)
+    case "$pad" in
+        ''|*[!0-9]*) pad=2 ;;
+    esac
+    [ "$pad" -ge 1 ] 2>/dev/null || pad=2
+    pad_s=$(indent_spaces "$pad")
+
+    # DIRECT domains resolve through domestic DoH so local/DNS answers keep
+    # good CN edge IPs; every other (proxied) domain resolves through DoH sent
+    # over the proxy, which cannot be poisoned even when plaintext DNS is.
+    {
+        grep -oE "DOMAIN-SUFFIX,[A-Za-z0-9_.-]+,DIRECT" "$CONF_FILE" 2>/dev/null \
+            | sed -E 's/^DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT$/"\+.\1"/'
+        grep -oE "DOMAIN,[A-Za-z0-9_.-]+,DIRECT" "$CONF_FILE" 2>/dev/null \
+            | sed -E 's/^DOMAIN,([A-Za-z0-9_.-]+),DIRECT$/"\1"/'
+        printf '%s\n' '"+.cn"' '"+.com.cn"' '"+.baidu.com"' '"+.douyin.com"' '"+.huawei.com"'
+    } | LC_ALL=C sort -u > "$doms"
+
+    {
+        printf '%snameserver:\n' "$pad_s"
+        printf '%s  - %s\n' "$pad_s" "'https://1.1.1.1/dns-query#RULES'"
+        printf '%s  - %s\n' "$pad_s" "'https://8.8.8.8/dns-query#RULES'"
+        printf '%sdefault-nameserver:\n' "$pad_s"
+        printf '%s  - 223.5.5.5\n' "$pad_s"
+        printf '%s  - 119.29.29.29\n' "$pad_s"
+        printf '%sproxy-server-nameserver:\n' "$pad_s"
+        printf '%s  - 223.5.5.5\n' "$pad_s"
+        printf '%s  - 119.29.29.29\n' "$pad_s"
+        printf '%sdirect-nameserver:\n' "$pad_s"
+        printf '%s  - %s\n' "$pad_s" "'https://doh.pub/dns-query'"
+        printf '%s  - %s\n' "$pad_s" "'https://223.5.5.5/dns-query'"
+        printf '%snameserver-policy:\n' "$pad_s"
+        while IFS= read -r d; do
+            [ -n "$d" ] && printf "%s  %s: ['https://doh.pub/dns-query', 'https://223.5.5.5/dns-query']\n" "$pad_s" "$d"
+        done < "$doms"
+    } > "$block"
+
+    awk -v pad="$pad" '
+    function indent(s) { match(s, /^[[:space:]]*/); return RLENGTH }
+    BEGIN { in_dns = 0; skip = 0; flow = 0 }
+    /^dns:[[:space:]]*$/ { in_dns = 1; print; next }
+    in_dns && /^[^[:space:]#]/ { in_dns = 0 }
+    !in_dns { print; next }
+    {
+        if (skip) {
+            if (flow) {
+                t = $0
+                o = gsub(/\[/, "[", t)
+                t = $0
+                c = gsub(/\]/, "]", t)
+                flow += o - c
+                next
+            }
+            ind = indent($0)
+            rest = $0
+            sub(/^[[:space:]]*/, "", rest)
+            if ($0 ~ /^[[:space:]]*$/) next
+            if (ind > pad || (ind == pad && rest ~ /^-[[:space:]]/)) next
+            skip = 0
+        }
+        if (indent($0) == pad) {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (line ~ /^(nameserver|nameserver-policy|default-nameserver|fallback|fallback-filter|proxy-server-nameserver|proxy-server-nameserver-policy|direct-nameserver|direct-nameserver-follow-policy|fallback-lazy-query|respect-rules)[[:space:]]*:/) {
+                val = line
+                sub(/^[^:]*:[[:space:]]*/, "", val)
+                if (val ~ /^\[/ || val ~ /^\{/) {
+                    t = val; o = gsub(/\[/, "[", t)
+                    t = val; c = gsub(/\]/, "]", t)
+                    t = val; o += gsub(/\{/, "{", t)
+                    t = val; c += gsub(/\}/, "}", t)
+                    if (o > c) flow = o - c
+                }
+                skip = 1
+                next
+            }
+        }
+        print
+    }
+    ' "$CONF_FILE" > "$base" || return 1
+
+    [ -s "$base" ] || return 1
+    awk -v bf="$block" '
+    /^dns:[[:space:]]*$/ && !done {
+        print
+        while ((getline l < bf) > 0) print l
+        close(bf)
+        done = 1
+        next
+    }
+    { print }
+    ' "$base" > "$out"
+
+    if [ -s "$out" ] && grep -q "^dns:" "$out" \
+        && grep -q "proxy-server-nameserver:" "$out" \
+        && grep -q "direct-nameserver:" "$out" \
+        && grep -q "nameserver-policy:" "$out"; then
+        mv "$out" "$CONF_FILE"
+    fi
+
+    rm -f "$base" "$out" "$block" "$doms"
+}
+
+# Reject QUIC (UDP/443) for non-CN destinations by placing the rule right at
+# the top of the rules list. It must come before the subscription's domain
+# rules (youtube/google etc.), otherwise those rewrite the UDP flow to the
+# proxy where the subscription nodes silently drop it. Domestic destinations
+# are exempted via GEOIP,CN so their QUIC keeps working direct. Clients
+# (especially the phone's YouTube app) then fall back to TCP/TLS at once.
+build_quic_reject() {
+    local conf=${1:-$CONF_FILE}
+    local tmp="${conf}.quic.tmp"
+    local rule="AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((GEOIP,CN)))),REJECT"
+    [ -f "$conf" ] || return 0
+    grep -qF "$rule" "$conf" && return 0
+
+    awk -v rule="$rule" '
+    BEGIN { done = 0 }
+    !done && /^rules:[[:space:]]*$/ {
+        print
+        print "    - '\''" rule "'\''"
+        done = 1
+        next
+    }
+    { print }
+    ' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+
+    if [ -s "$tmp" ] && grep -qF "$rule" "$tmp"; then
+        mv "$tmp" "$conf"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+# Recover the real hostname from TLS/HTTP sniffing and let it replace the
+# destination IP. The phone resolves through its own DoH (223.5.5.5), whose
+# answers for YouTube/Google are poisoned to unrelated IPs (e.g. Facebook).
+# mihomo then sees only a wrong IP with no domain, so the proxy dials that
+# wrong IP and the app stalls. With override-destination, the sniffed SNI is
+# used as the dial target instead, so the proxy connects to the real domain
+# even when the client's DNS is poisoned.
+build_sniffer_config() {
+    local conf=${1:-$CONF_FILE}
+    local tmp="${conf}.sniffer.tmp"
+    [ -f "$conf" ] || return 0
+    grep -q '^sniffer:[[:space:]]*$' "$conf" \
+        && grep -q '^[[:space:]]*override-destination: true' "$conf" && return 0
+
+    awk '
+    BEGIN { skip = 0 }
+    /^sniffer:[[:space:]]*$/ { skip = 1; next }
+    skip && /^[^[:space:]#]/ { skip = 0 }
+    skip { next }
+    { print }
+    END {
+        print ""
+        print "sniffer:"
+        print "  enable: true"
+        print "  force-dns-mapping: true"
+        print "  parse-pure-ip: true"
+        print "  override-destination: true"
+        print "  sniff:"
+        print "    HTTP:"
+        print "      ports: [80, 8080-8880]"
+        print "    TLS:"
+        print "      ports: [443, 8443]"
+        print "    QUIC:"
+        print "      ports: [443, 8443]"
+    }
+    ' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+
+    if [ -s "$tmp" ] && grep -q '^sniffer:$' "$tmp" \
+        && grep -q 'override-destination: true' "$tmp"; then
+        mv "$tmp" "$conf"
+    else
+        rm -f "$tmp"
+    fi
+}
+
 # A factory reset removes the MMDB from the overlay. Subscription configs
 # that use GeoIP rules fail to parse without it, so fetch it before starting
 # mihomo instead of waiting for the LuCI update action.
@@ -212,6 +413,16 @@ EOF
         # mihomo both on and off; rebuild on every start after subscription
         # updates replace config.yaml.
         build_fake_ip_filter
+
+        # Replace the subscription's mixed plaintext/encrypted resolvers with
+        # encrypted ones so UDP/QUIC lookups are not poisoned.
+        build_dns_config
+
+        # Force proxied clients off QUIC onto TCP; see build_quic_reject().
+        build_quic_reject
+
+        # Sniff the real SNI so poisoned client DNS cannot break the dial.
+        build_sniffer_config
     }
 
     # 同步 iptables.sh 端口
