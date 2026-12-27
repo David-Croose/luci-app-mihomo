@@ -8,6 +8,11 @@ API_BASE=http://127.0.0.1:9090
 # healthy. Do not block the ubus call waiting for NTP: kick the daemon once and
 # use -k for this one download so a factory-reset router can update in time.
 CURL_TLS_OPTS=""
+# Providers validate the client UA before serving a profile. The newer
+# subscription refuses ClashMetaForAndroid/2.8.9 with HTTP 403 "PLEASE
+# UPGRADE CLIENT", while clash-verge/v2.x works for both the old and the new
+# provider. Try modern clients first and keep the legacy UA as last resort.
+SUB_USER_AGENTS="clash-verge/v2.4.2 ClashMetaForAndroid/2.11.5.Meta ClashMetaForAndroid/2.8.9"
 wait_for_time() {
     local year
     year=$(date +%Y 2>/dev/null)
@@ -46,7 +51,7 @@ get_proxy_group() {
 
 is_info_node() {
     case "$1" in
-        *剩余流量*|*距离下次重置*|*套餐到期*|*客服邮箱*|*支持AI*|*最新官网*|*建议下载*) return 0 ;;
+        *剩余流量*|*距离下次重置*|*套餐到期*|*客服邮箱*|*支持AI*|*最新官网*|*建议下载*|官网*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -152,7 +157,10 @@ EOF
         # state so the LuCI first paint never waits on a slow provider.
         if [ "$svc_enabled" = "1" ]; then
             while [ "$attempt" -lt 4 ] && [ -z "$sub_info" ]; do
-                sub_info=$(curl -sI $CURL_TLS_OPTS --noproxy '*' --connect-timeout 4 --max-time 10 -L -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" 2>/dev/null | grep -i "subscription-userinfo" | sed 's/.*: //')
+                for ua in $SUB_USER_AGENTS; do
+                    sub_info=$(curl -sI $CURL_TLS_OPTS --noproxy '*' --connect-timeout 4 --max-time 10 -L -A "$ua" "$sub_url" 2>/dev/null | grep -i "subscription-userinfo:" | sed 's/.*: //')
+                    [ -n "$sub_info" ] && break
+                done
                 attempt=$((attempt + 1))
             done
         fi
@@ -287,46 +295,76 @@ update_subscription() {
     uci commit mihomo
 
     local tmp_file="/tmp/mihomo_sub.yaml"
-    local sub_attempt=0 sub_rc=1
-    rm -f "$tmp_file"
-    while [ "$sub_attempt" -lt 3 ]; do
-        curl -sL $CURL_TLS_OPTS --noproxy '*' --connect-timeout 5 --max-time 6 \
-            -H "User-Agent: ClashMetaForAndroid/2.8.9" "$sub_url" -o "$tmp_file" 2>/dev/null
-        sub_rc=$?
-        [ "$sub_rc" -eq 0 ] && [ -s "$tmp_file" ] && break
-        sub_attempt=$((sub_attempt + 1))
-        [ "$sub_attempt" -lt 3 ] && sleep 1
+    local decoded="/tmp/mihomo_sub_decoded.yaml"
+    local ua code sub_rc=0 sub_attempt sub_ok=0
+    local last_rc=0 last_http="" last_body=""
+    rm -f "$tmp_file" "$decoded"
+    for ua in $SUB_USER_AGENTS; do
+        sub_attempt=0
+        while [ "$sub_attempt" -lt 2 ]; do
+            code=$(curl -sL $CURL_TLS_OPTS --noproxy '*' --connect-timeout 4 --max-time 6 \
+                -A "$ua" "$sub_url" -o "$tmp_file" -w '%{http_code}' 2>/dev/null)
+            sub_rc=$?
+            sub_attempt=$((sub_attempt + 1))
+            [ -z "$code" ] && code="000"
+            if [ "$sub_rc" -eq 0 ] && [ "$code" = "200" ] && [ -s "$tmp_file" ]; then
+                if grep -q '^proxies:' "$tmp_file"; then
+                    sub_ok=1
+                    break
+                fi
+                if base64 -d "$tmp_file" > "$decoded" 2>/dev/null && [ -s "$decoded" ] \
+                    && grep -q '^proxies:' "$decoded"; then
+                    mv "$decoded" "$tmp_file"
+                    sub_ok=1
+                    break
+                fi
+                # HTTP 200 but not a Clash profile (provider notice page).
+                last_http="$code"
+                last_body=$(head -c 120 "$tmp_file" | tr '\r\n"' '   ' | tr -s ' ')
+            else
+                last_rc=$sub_rc
+                last_http="$code"
+                last_body=""
+                if [ "$sub_rc" -eq 0 ] && [ "$code" != "200" ] && [ -s "$tmp_file" ]; then
+                    last_body=$(head -c 120 "$tmp_file" | tr '\r\n"' '   ' | tr -s ' ')
+                fi
+            fi
+            # A rejected UA (HTTP 403/421) will stay rejected; try the next
+            # client string instead of retrying the same one.
+            [ "$sub_rc" -eq 0 ] && [ "$code" != "200" ] && break
+            [ -z "$last_body" ] && [ "$sub_attempt" -lt 2 ] && sleep 1
+        done
+        [ "$sub_ok" -eq 1 ] && break
     done
-    if [ "$sub_rc" -ne 0 ] || [ ! -s "$tmp_file" ]; then
+
+    if [ "$sub_ok" -ne 1 ]; then
+        if [ -n "$last_body" ]; then
+            echo "{\"result\":\"error\",\"message\":\"HTTP $last_http: $(json_escape "$last_body")\"}"
+            return
+        fi
+        if [ "$last_rc" -eq 0 ]; then
+            echo '{"result":"error","message":"Invalid subscription format (not Clash YAML)"}'
+            return
+        fi
         # Surface the curl failure reason: "update failed" alone hides the
         # common case where the WAN has no lease and DNS never resolves.
         local why="download failed"
-        case "$sub_rc" in
+        case "$last_rc" in
             6) why="DNS resolve failed, check WAN/internet" ;;
             7) why="connect failed, WAN may be down" ;;
             28) why="download timeout" ;;
             35|51|58|59|60|77|83) why="TLS error, check system time" ;;
         esac
-        echo "{\"result\":\"error\",\"message\":\"$why (curl rc=$sub_rc)\"}"
+        echo "{\"result\":\"error\",\"message\":\"$why (curl rc=$last_rc)\"}"
         return
-    fi
-
-    if ! grep -q '^proxies:' "$tmp_file"; then
-        local decoded="/tmp/mihomo_sub_decoded.yaml"
-        base64 -d "$tmp_file" > "$decoded" 2>/dev/null
-        if [ -s "$decoded" ] && grep -q '^proxies:' "$decoded"; then
-            mv "$decoded" "$tmp_file"
-        else
-            echo '{"result":"error","message":"Invalid subscription format (not Clash YAML)"}'
-            return
-        fi
     fi
 
     cp /etc/mihomo/config.yaml /etc/mihomo/config.yaml.bak 2>/dev/null
     cp "$tmp_file" /etc/mihomo/config.yaml
+    rm -f "$tmp_file" "$decoded"
 
-    # A corrupt/missing MMDB makes mihomo block at startup instead of
-    # serving the API, which leaves the node list permanently empty.
+    # A corrupt/missing MMDB makes mihomo block at startup instead of serving
+    # the API, which leaves the node list permanently empty.
     ensure_geoip
 
     /etc/init.d/mihomo restart >/dev/null 2>&1
@@ -335,7 +373,7 @@ update_subscription() {
     # The LuCI callback immediately calls getStatus(), which already waits for
     # the API and rebuilds the node list once it is ready.
     local i=0 api_ready=0
-    while [ "$i" -lt 5 ]; do
+    while [ "$i" -lt 12 ]; do
         if curl -s --noproxy '*' --connect-timeout 1 --max-time 1 "$API_BASE/version" >/dev/null 2>&1; then
             api_ready=1
             break
@@ -349,12 +387,16 @@ update_subscription() {
         group=$(get_proxy_group)
         first_real=$(curl -s --noproxy '*' "$API_BASE/proxies/$group" | jsonfilter -e '@.all[*]' 2>/dev/null \
             | grep -vF '剩余流量' | grep -vF '距离下次重置' | grep -vF '套餐到期' \
-            | grep -vF '客服邮箱' | grep -vF '支持AI' | grep -vF '最新官网' | grep -vF '建议下载' \
+            | grep -vF '客服邮箱' | grep -vF '支持AI' | grep -v '^官网' | grep -vF '最新官网' | grep -vF '建议下载' \
             | grep -vF '自动选择' | grep -vF '故障转移' | grep -vF "$group" | head -n 1)
         if [ -n "$first_real" ]; then
             curl -s --noproxy '*' -X PUT -H "Content-Type: application/json" \
                 -d "{\"name\":\"$(json_escape "$first_real")\"}" \
                 "$API_BASE/proxies/$group" >/dev/null 2>&1
+            # Persist so the delayed node restore in the init script and the
+            # LuCI dropdown stay in sync with the updated subscription.
+            uci set mihomo.main.selected_node="$first_real"
+            uci commit mihomo
         fi
     fi
 

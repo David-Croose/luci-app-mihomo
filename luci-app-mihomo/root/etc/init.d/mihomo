@@ -69,7 +69,9 @@ build_fake_ip_filter() {
                 | sed -E 's/^DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT$/"+.\1"/'
             grep -oE "DOMAIN,[A-Za-z0-9_.-]+,DIRECT" "$base" 2>/dev/null \
                 | sed -E 's/^DOMAIN,([A-Za-z0-9_.-]+),DIRECT$/"\1"/'
-            printf '%s\n' '"+.cn"' '"+.com.cn"' '"+.baidu.com"' '"+.douyin.com"' '"+.huawei.com"'
+            printf '%s\n' '"+.cn"' '"+.com.cn"' '"+.baidu.com"' '"+.douyin.com"' '"+.huawei.com"' \
+                '"+.qq.com"' '"+.jd.com"' '"+.taobao.com"' '"+.tmall.com"' '"+.bilibili.com"' \
+                '"+.mxzdy.com"' '"+.smartcuttech.com"'
         } | LC_ALL=C sort -u | awk -v lpad="$list_s" '{ print lpad "- " $0 }'
     } > "$fip"
 
@@ -128,7 +130,9 @@ build_dns_config() {
             | sed -E 's/^DOMAIN-SUFFIX,([A-Za-z0-9_.-]+),DIRECT$/"\+.\1"/'
         grep -oE "DOMAIN,[A-Za-z0-9_.-]+,DIRECT" "$CONF_FILE" 2>/dev/null \
             | sed -E 's/^DOMAIN,([A-Za-z0-9_.-]+),DIRECT$/"\1"/'
-        printf '%s\n' '"+.cn"' '"+.com.cn"' '"+.baidu.com"' '"+.douyin.com"' '"+.huawei.com"'
+        printf '%s\n' '"+.cn"' '"+.com.cn"' '"+.baidu.com"' '"+.douyin.com"' '"+.huawei.com"' \
+            '"+.qq.com"' '"+.jd.com"' '"+.taobao.com"' '"+.tmall.com"' '"+.bilibili.com"' \
+            '"+.mxzdy.com"' '"+.smartcuttech.com"'
     } | LC_ALL=C sort -u > "$doms"
 
     {
@@ -311,6 +315,93 @@ ensure_geoip() {
     return 1
 }
 
+# Newer subscription profiles rely on GEOSITE rules. Loading GeoSite.dat on
+# this 184MB router costs ~70MB RAM (mihomo always preloads the CN list) and
+# triggers the OOM killer, so convert each GEOSITE rule into a local
+# classical rule-provider shipped under /etc/mihomo/ruleset/geosite.
+# geolocation-!cn is dropped because the trailing MATCH rule already sends
+# unmatched traffic to the same final group; unknown categories are dropped.
+build_geosite_rules() {
+    local conf=${1:-$CONF_FILE}
+    local tmp="${conf}.geosite.tmp"
+    local tmp2="${conf}.geosite.tmp2"
+    local prov="${conf}.geosite.prov"
+    [ -f "$conf" ] || return 0
+    grep -q 'GEOSITE,' "$conf" || return 0
+
+    local used cat okcats=""
+    used=$(grep -oE 'GEOSITE,[A-Za-z0-9!._-]+' "$conf" 2>/dev/null | cut -d, -f2 | tr 'A-Z' 'a-z' | sort -u)
+    for cat in $used; do
+        [ -f "/etc/mihomo/ruleset/geosite/$cat.yaml" ] && okcats="$okcats $cat"
+    done
+
+    awk -v maps="$okcats" '
+    BEGIN { n = split(maps, m, " "); for (i = 1; i <= n; i++) ok[m[i]] = 1 }
+    /GEOSITE,/ {
+        s = $0
+        sub(/^[[:space:]]*-[[:space:]]*/, "", s)
+        gsub(/["\047]/, "", s)
+        if (s ~ /^GEOSITE,/) {
+            split(s, a, ",")
+            cat = tolower(a[2]); target = a[3]
+            if (cat in ok) {
+                match($0, /^[[:space:]]*-[[:space:]]*/)
+                pfx = substr($0, RSTART, RLENGTH)
+                printf "%s\047RULE-SET,geosite-%s,%s\047\n", pfx, cat, target
+            }
+            next
+        }
+    }
+    { print }
+    ' "$conf" > "$tmp" || { rm -f "$tmp"; return 1; }
+
+    [ -s "$tmp" ] || { rm -f "$tmp"; return 1; }
+    grep -q 'GEOSITE,' "$tmp" && { rm -f "$tmp"; return 1; }
+
+    : > "$prov"
+    for cat in $okcats; do
+        {
+            printf '  "geosite-%s":\n' "$cat"
+            printf '    type: file\n'
+            printf '    behavior: classical\n'
+            printf '    path: ./ruleset/geosite/%s.yaml\n' "$cat"
+        } >> "$prov"
+    done
+
+    if [ -s "$prov" ]; then
+        if grep -q '^rule-providers:[[:space:]]*$' "$tmp"; then
+            awk -v pf="$prov" '
+            !done && /^rule-providers:[[:space:]]*$/ {
+                print
+                while ((getline l < pf) > 0) print l
+                close(pf)
+                done = 1
+                next
+            }
+            { print }
+            ' "$tmp" > "$tmp2"
+        else
+            awk -v pf="$prov" '
+            !done && /^rules:[[:space:]]*$/ {
+                print "rule-providers:"
+                while ((getline l < pf) > 0) print l
+                close(pf)
+                done = 1
+            }
+            { print }
+            ' "$tmp" > "$tmp2"
+        fi
+    else
+        cp "$tmp" "$tmp2"
+    fi
+
+    if [ -s "$tmp2" ] && ! grep -q 'GEOSITE,' "$tmp2" \
+        && { [ ! -s "$prov" ] || grep -q '^rule-providers:' "$tmp2"; }; then
+        mv "$tmp2" "$conf"
+    fi
+    rm -f "$tmp" "$tmp2" "$prov"
+}
+
 start_service() {
     CURL_TLS_OPTS=""
     local year
@@ -392,6 +483,21 @@ EOF
             fi
         fi
 
+        # Subscription configs may bring their own controller port or secret
+        # (e.g. 127.0.0.1:9099). The LuCI backend, node switching and the
+        # startup node restore all talk to 127.0.0.1:9090 without a secret,
+        # so normalize these fields on every start/update.
+        if grep -q "^external-controller:" "$CONF_FILE"; then
+            sed -i "s/^external-controller:.*/external-controller: 127.0.0.1:9090/" "$CONF_FILE"
+        else
+            echo "external-controller: 127.0.0.1:9090" >> "$CONF_FILE"
+        fi
+        if grep -q "^secret:" "$CONF_FILE"; then
+            sed -i "s/^secret:.*/secret: ''/" "$CONF_FILE"
+        else
+            echo "secret: ''" >> "$CONF_FILE"
+        fi
+
         # 确保 dns 段存在 enhanced-mode: fake-ip（透明代理必需）
         if ! grep -q "enhanced-mode:" "$CONF_FILE"; then
             sed -i '/^dns:/a\    enhanced-mode: fake-ip' "$CONF_FILE"
@@ -423,6 +529,10 @@ EOF
 
         # Sniff the real SNI so poisoned client DNS cannot break the dial.
         build_sniffer_config
+
+        # Rewrite provider GEOSITE rules to local rule-providers so mihomo
+        # does not need the memory-hungry GeoSite.dat database.
+        build_geosite_rules
     }
 
     # 同步 iptables.sh 端口
